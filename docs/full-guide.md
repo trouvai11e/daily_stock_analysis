@@ -1192,6 +1192,17 @@ Issue #1742 在个股分析报告的 `dashboard.signal_attribution` 中新增信
 
 `signal_attribution` 是可选展示字段（非必填）。缺失不会失败完整性检查，也不会写入 `missing` 列表或触发补全 prompt；存在时会被归一化并在支持的报告路径展示。
 
+#### 近期已确认 K 线形态证据（Issue #2783）
+
+网页「核心洞察」、新版邮件卡片「当日行情与技术透视」和分享图「技术参考」将每个形态单独列为一行，依次显示形态名称、确认日期与方向。没有符合条件的形态时隐藏整个区域。独立 Agent / MCP 扫描和日线缓存写入使用交易所收盘截止日。港股收市竞价按全日 16:10、半日 12:10（香港时间）保守确认。盘中写入的旧缓存需刷新，不能直接当作收盘证据。
+
+个股分析链路（普通分析与 Agent 分析）复用统一的纯确定性 K 线形态引擎 `src/core/candlestick_patterns.py`（同时服务 Agent / MCP `analyze_pattern` 工具与个股报告投影），在不改变既有 `signal_score`、`buy_signal` 或决策护栏权重的前提下，补充最近 2 个已完成交易日内确认的辅助形态证据：
+
+- **支持范围**：引擎共覆盖 14 种形态（其中 11 种进入个股报告候选：`morning_star`、`evening_star`、`bullish_engulfing`、`bearish_engulfing`、`three_white_soldiers`、`three_black_crows`、`hammer`、`hanging_man`、`inverted_hammer`、`shooting_star`、`double_bottom`；`doji`、`large_bullish`、`large_bearish` 与 20 日放量突破/箱体震荡保留在 Agent 扫描结果中，不进入个股报告轻展示）。
+- **已收盘交易日门控**：流水线保留实时行情叠加前的历史日线用于形态确认，并结合交易日历 `resolve_pattern_closed_through()` 过滤盘中未收盘或未来 K 线；盘中阶段回退至上一已完成交易日，日历不可用、收盘终态未核验或本地缓存陈旧时安全静默省略。
+- **双底突破严格确认**：要求两个经左右各 2 根有效 K 线确认的局部低点（间距 ≥ 5 根、低点价差严格 < 3%、两低点间颈线高出较高低点严格 > 3%），仅在首次以**收盘价严格站上颈线**（且不早于第二低点确认完成、突破前未创更低低点）的最近 2 个已完成交易日内输出，不重复顺延旧突破。
+- **报告与 API 契约**：报告最多展示 2 条高优先级形态，仅持久化 4 个受控机器字段（`pattern_id`、`direction`、`strength`、`confirmed_date`），所有中/英/韩展示文案均由白名单目录生成；API 通过可选 `report.details.candlestick_patterns` 暴露，历史回放与 `SAVE_CONTEXT_SNAPSHOT=false` 均兼容，无形态或旧记录静默不展示，无需新增任何配置开关或告警规则。
+
 #### 告警、持仓和历史联动（Issue #1386 P6）
 
 P6 将既有 `market_phase_summary` 与 `analysis_context_pack_overview` 复用到告警、持仓、历史、回测和通知链路，不新增 phase/pack 协议，也不做数据库迁移。告警触发记录仍使用现有 `diagnostics` 文本字段；当 diagnostics 可 JSON 化时，worker 会在 `status=triggered` 记录中合并写入 `analysis_visibility.market_phase_summary`、`analysis_visibility.analysis_context_pack_overview` 和 `analysis_visibility.source`。旧纯文本 diagnostics 继续保留原文，Alert API 派生字段为空且 `analysis_visibility_source=legacy_text`。
@@ -1857,9 +1868,10 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 | `/api/v1/analysis/tasks/stream` | GET (SSE) | 订阅任务实时状态流；`task_progress` 可选携带 `flow_event` 增量运行流事件 |
 | `/api/v1/analysis/tasks/{task_id}/flow` | GET | 查询 active task 的运行流快照 |
 | `/api/v1/analysis/status/{task_id}` | GET | 查询任务状态 |
-| `/api/v1/screening/screen/tasks` | POST | 后台提交选股任务（需先开启 `SCREENING_ENABLED`） |
+| `/api/v1/screening/screen/tasks` | POST | 后台提交选股任务（需先开启 `SCREENING_ENABLED`；支持 `market="cn"` 与 `market="us"`，美股默认 `us_momentum_quality` 扫描 11 个行业，无行业快照或自定义池时使用 `us_liquid_momentum` 量价策略，界面分开显示近期动态与模型推测，没有内容时隐藏，详见 `docs/screening-engine.md`） |
 | `/api/v1/screening/screen/tasks/{task_id}` | GET | 查询选股任务状态与完成结果 |
 | `/api/v1/history` | GET | 查询分析历史 |
+| `/api/v1/history/daily` | GET | 首页「历史」默认按分析时间倒序逐份显示个股报告，滚动到底可加载更多。省略 `date` 时，`total` 为报告数，`analysis_count` 为 1。选择北京时间的日期后按股票归组，每股显示当日最新报告及份数，清除日期恢复全部。翻页发现历史变化后，旧列表在同步成功前暂停打开报告，失败可重试。两种视图的 `is_latest` 都按同股所有代码写法跨页判断。 |
 | `/api/v1/history/{record_id}/share-image` | GET | 生成浏览器版历史报告 PNG 分享图，需要可用的 `MD2IMG_ENGINE` |
 | `/api/v1/history/{record_id}/share-image-html` | GET | 生成供 Electron 桌面端内置 Chromium 截图的受限分享图 HTML |
 | `/api/v1/history/{record_id}/diagnostics` | GET | 查询历史报告运行诊断摘要与脱敏复制文本 |
@@ -2040,6 +2052,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 ## Agent 工具数据缓存与持久化
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
+- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。
 - `search_stock_news` 与 `search_comprehensive_intel` 成功返回后会 best-effort 写入 `news_intel`，复用现有 URL / fallback key 去重逻辑。
